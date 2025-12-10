@@ -1,124 +1,188 @@
 #include "transient.h"
+#include "solver.h"
 #include "diode.h"
 #include <stdlib.h>
 #include <math.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#define MAX_NR_ITERATIONS 50
+#define NR_TOLERANCE 1e-6
 
-SimulationResults *transient_results_create(int initial_capacity) {
-    SimulationResults *results = malloc(sizeof(SimulationResults));
-    if (!results) return NULL;
+void transient_init(TransientSim *sim, Circuit *circuit, double dt, double t_end) {
+    sim->circuit = circuit;
+    sim->dt = dt;
+    sim->t_end = t_end;
+    sim->current_time = 0.0;
+    sim->num_steps = (int)(t_end / dt) + 1;
     
-    results->states = malloc(sizeof(SimulationState) * initial_capacity);
-    if (!results->states) {
-        free(results);
-        return NULL;
-    }
+    // Allocate result storage
+    sim->time_points = (double *)calloc(sim->num_steps, sizeof(double));
+    sim->node_voltages = (double *)calloc(sim->num_steps * circuit->num_nodes, sizeof(double));
+    sim->diode_currents = (double *)calloc(sim->num_steps, sizeof(double));
     
-    results->num_points = 0;
-    results->capacity = initial_capacity;
-    return results;
+    // Initialize solver
+    solver_init(&sim->solver, circuit->num_nodes);
 }
 
-void transient_results_free(SimulationResults *results) {
-    if (results) {
-        free(results->states);
-        free(results);
+void transient_free(TransientSim *sim) {
+    free(sim->time_points);
+    free(sim->node_voltages);
+    free(sim->diode_currents);
+    solver_free(&sim->solver);
+}
+
+static double get_source_voltage(TransientSim *sim, double time) {
+    Circuit *c = sim->circuit;
+    
+    switch (c->source_type) {
+        case SOURCE_DC:
+            return c->source_amplitude;
+        case SOURCE_SINE:
+            return c->source_amplitude * sin(2.0 * M_PI * c->source_frequency * time);
+        case SOURCE_PULSE:
+            {
+                double period = 1.0 / c->source_frequency;
+                double t_mod = fmod(time, period);
+                return (t_mod < period / 2.0) ? c->source_amplitude : 0.0;
+            }
+        default:
+            return 0.0;
     }
 }
 
-int transient_results_add(SimulationResults *results, const SimulationState *state) {
-    if (results->num_points >= results->capacity) {
-        int new_capacity = results->capacity * 2;
-        SimulationState *new_states = realloc(results->states, 
-                                               sizeof(SimulationState) * new_capacity);
-        if (!new_states) return -1;
-        results->states = new_states;
-        results->capacity = new_capacity;
+static int solve_timestep(TransientSim *sim, double *v_prev, double *v_curr) {
+    Circuit *c = sim->circuit;
+    Solver *s = &sim->solver;
+    double dt = sim->dt;
+    
+    // Copy previous solution as initial guess
+    for (int i = 0; i < c->num_nodes; i++) {
+        v_curr[i] = v_prev[i];
     }
     
-    results->states[results->num_points++] = *state;
+    // Newton-Raphson iteration for nonlinear elements
+    for (int iter = 0; iter < MAX_NR_ITERATIONS; iter++) {
+        solver_clear(s);
+        
+        // Add resistor (between node 0 and node 1)
+        double g_r = 1.0 / c->resistance;
+        solver_add_conductance(s, 0, 1, g_r);
+        
+        // Add capacitor using trapezoidal integration
+        // i_c = C * dv/dt ≈ C * (v_new - v_old) / dt
+        // Using companion model: G_eq = 2*C/dt, I_eq = G_eq*v_old + i_old
+        double g_c = 2.0 * c->capacitance / dt;
+        solver_add_conductance(s, 1, -1, g_c);  // node 1 to ground
+        
+        // Historical current from capacitor
+        double i_c_hist = g_c * v_prev[1];
+        solver_add_current(s, 1, i_c_hist);
+        
+        // Add diode using Newton-Raphson linearization
+        // Diode between node 0 (anode) and node 1 (cathode)
+        double v_anode = v_curr[0];
+        double v_cathode = v_curr[1];
+        double g_d = diode_conductance(&c->diode, v_anode, v_cathode);
+        double i_d = diode_current(&c->diode, v_anode, v_cathode);
+        
+        // Linearized diode: i = g_d * v_d + I_eq
+        // where I_eq = i_d - g_d * v_d_operating
+        double v_d_op = v_anode - v_cathode;
+        double i_eq = i_d - g_d * v_d_op;
+        
+        solver_add_conductance(s, 0, 1, g_d);
+        solver_add_current(s, 0, -i_eq);  // Current flows out of anode
+        solver_add_current(s, 1, i_eq);   // Current flows into cathode
+        
+        // Add voltage source
+        double v_source = get_source_voltage(sim, sim->current_time);
+        solver_set_voltage(s, 0, v_source);
+        
+        // Solve the system
+        if (solver_solve(s) != 0) {
+            return -1;
+        }
+        
+        // Check convergence
+        double max_diff = 0.0;
+        for (int i = 0; i < c->num_nodes; i++) {
+            double diff = fabs(solver_get_voltage(s, i) - v_curr[i]);
+            if (diff > max_diff) max_diff = diff;
+            v_curr[i] = solver_get_voltage(s, i);
+        }
+        
+        if (max_diff < NR_TOLERANCE) {
+            return 0;  // Converged
+        }
+    }
+    
+    // Failed to converge but continue with best estimate
     return 0;
 }
 
-double transient_source_voltage(const TransientParams *params, double time) {
-    if (params->frequency <= 0.0) {
-        /* DC source */
-        return params->v_source;
+int transient_run(TransientSim *sim) {
+    Circuit *c = sim->circuit;
+    int n = c->num_nodes;
+    
+    double *v_prev = (double *)calloc(n, sizeof(double));
+    double *v_curr = (double *)calloc(n, sizeof(double));
+    
+    // Initial conditions (all nodes at 0V)
+    for (int i = 0; i < n; i++) {
+        v_prev[i] = 0.0;
+        v_curr[i] = 0.0;
     }
-    /* Sinusoidal source */
-    return params->v_source * sin(2.0 * M_PI * params->frequency * time);
+    
+    int step = 0;
+    sim->current_time = 0.0;
+    
+    while (sim->current_time <= sim->t_end && step < sim->num_steps) {
+        // Store time point
+        sim->time_points[step] = sim->current_time;
+        
+        // Solve this timestep
+        if (solve_timestep(sim, v_prev, v_curr) != 0) {
+            free(v_prev);
+            free(v_curr);
+            return -1;
+        }
+        
+        // Store results
+        for (int i = 0; i < n; i++) {
+            sim->node_voltages[step * n + i] = v_curr[i];
+        }
+        
+        // Calculate and store diode current
+        double i_diode = diode_current(&c->diode, v_curr[0], v_curr[1]);
+        sim->diode_currents[step] = i_diode;
+        
+        // Advance time
+        for (int i = 0; i < n; i++) {
+            v_prev[i] = v_curr[i];
+        }
+        sim->current_time += sim->dt;
+        step++;
+    }
+    
+    sim->num_steps = step;
+    
+    free(v_prev);
+    free(v_curr);
+    
+    return 0;
 }
 
-SimulationResults *transient_simulate(const Circuit *circuit, 
-                                       const TransientParams *params) {
-    int estimated_points = (int)((params->t_end - params->t_start) / params->dt) + 1;
-    SimulationResults *results = transient_results_create(estimated_points);
-    if (!results) return NULL;
-    
-    /* Initial conditions */
-    double v_cap = 0.0;  /* Capacitor starts discharged */
-    double time = params->t_start;
-    
-    while (time <= params->t_end) {
-        double v_source = transient_source_voltage(params, time);
-        
-        /* Calculate node voltage (simplified: node between R and parallel D-C) */
-        /* Using nodal analysis: (Vs - Vn)/R = Id + Ic */
-        /* For forward Euler: Ic = C * dVc/dt ≈ C * (Vn - Vc_prev) / dt */
-        
-        /* Iterative solution for node voltage */
-        double v_node = v_cap;  /* Initial guess */
-        
-        for (int iter = 0; iter < 20; iter++) {
-            /* Current through resistor */
-            double i_resistor = (v_source - v_node) / circuit->resistance;
-            
-            /* Diode current (cathode at ground, anode at v_node) */
-            double i_diode = diode_current(&circuit->diode, v_node);
-            
-            /* Capacitor current: C * dV/dt */
-            /* For implicit: i_cap = C * (v_node - v_cap) / dt */
-            double i_cap = circuit->capacitance * (v_node - v_cap) / params->dt;
-            
-            /* KCL residual: i_resistor - i_diode - i_cap = 0 */
-            double residual = i_resistor - i_diode - i_cap;
-            
-            /* Newton-Raphson update */
-            /* d(residual)/d(v_node) = -1/R - dId/dV - C/dt */
-            double g_diode = diode_conductance(&circuit->diode, v_node);
-            double jacobian = -1.0/circuit->resistance - g_diode - circuit->capacitance/params->dt;
-            
-            double delta_v = -residual / jacobian;
-            v_node += delta_v;
-            
-            if (fabs(delta_v) < 1e-9) break;
-        }
-        
-        /* Calculate final currents */
-        double i_diode = diode_current(&circuit->diode, v_node);
-        double i_cap = circuit->capacitance * (v_node - v_cap) / params->dt;
-        
-        /* Record state */
-        SimulationState state = {
-            .time = time,
-            .v_node = v_node,
-            .i_diode = i_diode,
-            .i_capacitor = i_cap,
-            .v_capacitor = v_cap
-        };
-        
-        if (transient_results_add(results, &state) != 0) {
-            transient_results_free(results);
-            return NULL;
-        }
-        
-        /* Update capacitor voltage for next step */
-        v_cap = v_node;
-        time += params->dt;
-    }
-    
-    return results;
+double transient_get_voltage(TransientSim *sim, int step, int node) {
+    if (step < 0 || step >= sim->num_steps) return 0.0;
+    if (node < 0 || node >= sim->circuit->num_nodes) return 0.0;
+    return sim->node_voltages[step * sim->circuit->num_nodes + node];
+}
+
+double transient_get_diode_current(TransientSim *sim, int step) {
+    if (step < 0 || step >= sim->num_steps) return 0.0;
+    return sim->diode_currents[step];
+}
+
+double transient_get_time(TransientSim *sim, int step) {
+    if (step < 0 || step >= sim->num_steps) return 0.0;
+    return sim->time_points[step];
 }

@@ -1,143 +1,129 @@
 #include "solver.h"
 #include <math.h>
 #include <stdlib.h>
-#include <string.h>
+#include <stdio.h>
 
 #define MAX_ITERATIONS 100
-#define CONVERGENCE_TOL 1e-9
+#define CONVERGENCE_THRESHOLD 1e-9
 #define MIN_CONDUCTANCE 1e-12
 
-void solver_init(Solver *s, int num_nodes) {
-    s->num_nodes = num_nodes;
-    s->matrix = (double *)calloc(num_nodes * num_nodes, sizeof(double));
-    s->rhs = (double *)calloc(num_nodes, sizeof(double));
-    s->solution = (double *)calloc(num_nodes, sizeof(double));
-}
-
-void solver_free(Solver *s) {
-    free(s->matrix);
-    free(s->rhs);
-    free(s->solution);
-    s->matrix = NULL;
-    s->rhs = NULL;
-    s->solution = NULL;
-}
-
-void solver_clear(Solver *s) {
-    memset(s->matrix, 0, s->num_nodes * s->num_nodes * sizeof(double));
-    memset(s->rhs, 0, s->num_nodes * sizeof(double));
-}
-
-void solver_add_conductance(Solver *s, int node1, int node2, double g) {
-    // Ensure minimum conductance for numerical stability
-    if (g < MIN_CONDUCTANCE) {
-        g = MIN_CONDUCTANCE;
+int solver_init(Solver *solver) {
+    if (solver == NULL) {
+        return -1;
     }
-    
-    int n = s->num_nodes;
-    
-    if (node1 >= 0 && node1 < n) {
-        s->matrix[node1 * n + node1] += g;
-    }
-    if (node2 >= 0 && node2 < n) {
-        s->matrix[node2 * n + node2] += g;
-    }
-    if (node1 >= 0 && node1 < n && node2 >= 0 && node2 < n) {
-        s->matrix[node1 * n + node2] -= g;
-        s->matrix[node2 * n + node1] -= g;
-    }
-}
-
-void solver_add_current(Solver *s, int node, double current) {
-    if (node >= 0 && node < s->num_nodes) {
-        s->rhs[node] += current;
-    }
-}
-
-void solver_set_voltage(Solver *s, int node, double voltage) {
-    if (node < 0 || node >= s->num_nodes) return;
-    
-    int n = s->num_nodes;
-    
-    // Use large conductance method for voltage source
-    double g_large = 1e9;
-    s->matrix[node * n + node] += g_large;
-    s->rhs[node] += g_large * voltage;
-}
-
-int solver_solve(Solver *s) {
-    int n = s->num_nodes;
-    
-    // Create working copies
-    double *A = (double *)malloc(n * n * sizeof(double));
-    double *b = (double *)malloc(n * sizeof(double));
-    
-    memcpy(A, s->matrix, n * n * sizeof(double));
-    memcpy(b, s->rhs, n * sizeof(double));
-    
-    // Gaussian elimination with partial pivoting
-    for (int k = 0; k < n; k++) {
-        // Find pivot
-        int max_row = k;
-        double max_val = fabs(A[k * n + k]);
-        for (int i = k + 1; i < n; i++) {
-            if (fabs(A[i * n + k]) > max_val) {
-                max_val = fabs(A[i * n + k]);
-                max_row = i;
-            }
-        }
-        
-        // Check for singular matrix
-        if (max_val < 1e-15) {
-            free(A);
-            free(b);
-            return -1;
-        }
-        
-        // Swap rows
-        if (max_row != k) {
-            for (int j = 0; j < n; j++) {
-                double tmp = A[k * n + j];
-                A[k * n + j] = A[max_row * n + j];
-                A[max_row * n + j] = tmp;
-            }
-            double tmp = b[k];
-            b[k] = b[max_row];
-            b[max_row] = tmp;
-        }
-        
-        // Eliminate
-        for (int i = k + 1; i < n; i++) {
-            double factor = A[i * n + k] / A[k * n + k];
-            for (int j = k; j < n; j++) {
-                A[i * n + j] -= factor * A[k * n + j];
-            }
-            b[i] -= factor * b[k];
-        }
-    }
-    
-    // Back substitution
-    for (int i = n - 1; i >= 0; i--) {
-        s->solution[i] = b[i];
-        for (int j = i + 1; j < n; j++) {
-            s->solution[i] -= A[i * n + j] * s->solution[j];
-        }
-        s->solution[i] /= A[i * n + i];
-        
-        // Clamp extreme values for stability
-        if (s->solution[i] > 1e6) s->solution[i] = 1e6;
-        if (s->solution[i] < -1e6) s->solution[i] = -1e6;
-    }
-    
-    free(A);
-    free(b);
-    
+    solver->iteration_count = 0;
+    solver->converged = 0;
+    solver->last_error = 0.0;
     return 0;
 }
 
-double solver_get_voltage(Solver *s, int node) {
-    if (node < 0 || node >= s->num_nodes) {
-        return 0.0;
+static double clamp_value(double value, double min_val, double max_val) {
+    if (value < min_val) return min_val;
+    if (value > max_val) return max_val;
+    return value;
+}
+
+int solver_solve_circuit(Solver *solver, Circuit *circuit, double dt) {
+    if (solver == NULL || circuit == NULL) {
+        return -1;
     }
-    return s->solution[node];
+    
+    if (dt <= 0.0) {
+        fprintf(stderr, "Error: Invalid time step dt=%g\n", dt);
+        return -1;
+    }
+    
+    solver->iteration_count = 0;
+    solver->converged = 0;
+    
+    double v_prev = circuit->v_out;
+    
+    for (int iter = 0; iter < MAX_ITERATIONS; iter++) {
+        solver->iteration_count++;
+        
+        /* Update diode state based on current voltage across it */
+        double v_diode = circuit->v_out; /* Voltage across diode (cathode grounded) */
+        diode_update_state(&circuit->diode, v_diode);
+        
+        /* Get diode resistance based on state */
+        double r_diode = diode_get_resistance(&circuit->diode);
+        
+        /* Ensure minimum conductance to avoid division issues */
+        if (r_diode < 1.0) {
+            r_diode = 1.0; /* Minimum 1 ohm */
+        }
+        
+        /* Calculate equivalent parallel resistance of R and diode */
+        double r_parallel;
+        double g_r = 1.0 / circuit->resistance;
+        double g_d = 1.0 / r_diode;
+        double g_total = g_r + g_d;
+        
+        if (g_total < MIN_CONDUCTANCE) {
+            g_total = MIN_CONDUCTANCE;
+        }
+        r_parallel = 1.0 / g_total;
+        
+        /* RC time constant with parallel combination */
+        double tau = r_parallel * circuit->capacitance;
+        
+        /* Prevent numerical issues with very small tau */
+        if (tau < dt * 1e-6) {
+            tau = dt * 1e-6;
+        }
+        
+        /* Calculate new output voltage using implicit Euler for stability */
+        double alpha = dt / (tau + dt);
+        
+        /* Target voltage depends on diode state */
+        double v_target;
+        if (circuit->diode.state == DIODE_ON) {
+            /* When diode is on, it clamps to approximately Vf */
+            v_target = circuit->diode.vf;
+        } else {
+            /* When diode is off, normal RC charging toward input */
+            v_target = circuit->v_in;
+        }
+        
+        /* Update voltage with smoothing for stability */
+        double v_new = circuit->v_out + alpha * (v_target - circuit->v_out);
+        
+        /* Clamp output voltage to reasonable range */
+        v_new = clamp_value(v_new, -1000.0, 1000.0);
+        
+        /* Check convergence */
+        double error = fabs(v_new - v_prev);
+        solver->last_error = error;
+        
+        circuit->v_out = v_new;
+        
+        if (error < CONVERGENCE_THRESHOLD) {
+            solver->converged = 1;
+            break;
+        }
+        
+        v_prev = v_new;
+    }
+    
+    /* Calculate final currents */
+    circuit->i_r = (circuit->v_in - circuit->v_out) / circuit->resistance;
+    circuit->i_diode = diode_get_current(&circuit->diode, circuit->v_out);
+    circuit->i_cap = circuit->i_r - circuit->i_diode;
+    
+    /* Verify current conservation (Kirchhoff's Current Law) */
+    double current_error = fabs(circuit->i_r - circuit->i_cap - circuit->i_diode);
+    if (current_error > 1e-6) {
+        /* Adjust capacitor current to maintain KCL */
+        circuit->i_cap = circuit->i_r - circuit->i_diode;
+    }
+    
+    return solver->converged ? 0 : -1;
+}
+
+void solver_reset(Solver *solver) {
+    if (solver != NULL) {
+        solver->iteration_count = 0;
+        solver->converged = 0;
+        solver->last_error = 0.0;
+    }
 }

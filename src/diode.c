@@ -1,56 +1,85 @@
 #include "diode.h"
 #include <math.h>
 
-void diode_init(Diode *d, double vf, double ron, double roff) {
-    d->forward_voltage = vf;
-    d->resistance_on = ron;
-    d->resistance_off = roff;
-    d->is_conducting = 0;
+void diode_init(Diode *diode, double vf, double ron, double roff) {
+    if (diode == NULL) {
+        return;
+    }
+    diode->vf = vf;
+    diode->ron = ron;
+    diode->roff = roff;
+    diode->state = DIODE_OFF;
 }
 
-double diode_current(Diode *d, double v_anode, double v_cathode) {
-    double v_diode = v_anode - v_cathode;
-    double current;
+void diode_init_default(Diode *diode) {
+    diode_init(diode, DEFAULT_VF, DEFAULT_RON, DEFAULT_ROFF);
+}
+
+DiodeState diode_update_state(Diode *diode, double voltage) {
+    if (diode == NULL) {
+        return DIODE_OFF;
+    }
     
-    if (v_diode >= d->forward_voltage) {
-        // Diode is conducting - use low resistance
-        d->is_conducting = 1;
-        // Current flows from anode to cathode (positive current)
-        current = (v_diode - d->forward_voltage) / d->resistance_on;
-    } else if (v_diode > 0) {
-        // Transition region - smooth interpolation for numerical stability
-        d->is_conducting = 0;
-        double ratio = v_diode / d->forward_voltage;
-        // Smooth transition using cubic interpolation
-        double blend = ratio * ratio * (3.0 - 2.0 * ratio);
-        double r_eff = d->resistance_off * (1.0 - blend) + d->resistance_on * blend;
-        current = v_diode / r_eff;
+    /* Add hysteresis to prevent oscillation at threshold */
+    double threshold = diode->vf;
+    if (diode->state == DIODE_ON) {
+        threshold -= 0.01; /* Small hysteresis band */
+    }
+    
+    if (voltage >= threshold) {
+        diode->state = DIODE_ON;
     } else {
-        // Diode is reverse biased - use high resistance
-        d->is_conducting = 0;
-        // Small reverse leakage current
-        current = v_diode / d->resistance_off;
+        diode->state = DIODE_OFF;
+    }
+    return diode->state;
+}
+
+double diode_get_resistance(const Diode *diode) {
+    if (diode == NULL) {
+        return DEFAULT_ROFF;
+    }
+    return (diode->state == DIODE_ON) ? diode->ron : diode->roff;
+}
+
+double diode_get_current(const Diode *diode, double voltage) {
+    if (diode == NULL) {
+        return 0.0;
+    }
+    
+    double current;
+    if (diode->state == DIODE_ON) {
+        /* When on, current flows if voltage exceeds forward voltage */
+        double effective_voltage = voltage - diode->vf;
+        if (effective_voltage > 0.0) {
+            current = effective_voltage / diode->ron;
+        } else {
+            /* Diode is on but voltage dropped below Vf - return small current */
+            current = 0.0;
+        }
+    } else {
+        /* When off, very small leakage current (can be negative for reverse bias) */
+        if (voltage > 0.0) {
+            current = voltage / diode->roff;
+        } else {
+            /* Reverse bias - limit reverse current */
+            current = voltage / diode->roff;
+            /* Clamp reverse current to prevent numerical issues */
+            if (current < -1e-9) {
+                current = -1e-9;
+            }
+        }
     }
     
     return current;
 }
 
-double diode_conductance(Diode *d, double v_anode, double v_cathode) {
-    double v_diode = v_anode - v_cathode;
-    
-    if (v_diode >= d->forward_voltage) {
-        return 1.0 / d->resistance_on;
-    } else if (v_diode > 0) {
-        // Smooth transition region
-        double ratio = v_diode / d->forward_voltage;
-        double blend = ratio * ratio * (3.0 - 2.0 * ratio);
-        double r_eff = d->resistance_off * (1.0 - blend) + d->resistance_on * blend;
-        return 1.0 / r_eff;
-    } else {
-        return 1.0 / d->resistance_off;
+const char* diode_state_string(DiodeState state) {
+    switch (state) {
+        case DIODE_ON:
+            return "ON";
+        case DIODE_OFF:
+            return "OFF";
+        default:
+            return "UNKNOWN";
     }
-}
-
-int diode_is_on(Diode *d) {
-    return d->is_conducting;
 }
